@@ -22,7 +22,17 @@ import {
 
 const SEARCH_URL = "https://duckduckgo.com/?q=";
 
-type Tab = Awaited<ReturnType<typeof BrowserExtension.getTabs>>[number];
+// The runtime supplies the bridge; the published SDK doesn't declare these fields yet.
+type Tab = BrowserExtension.Tab & { browserLabel?: string };
+type OmniBookmark = Omit<Bookmark, "domain"> & { browserId?: string; browserLabel?: string };
+type BrowserBookmark = Omit<OmniBookmark, "folder"> & {
+  browserId: string;
+  browserLabel: string;
+  folder: string[];
+};
+const { getBookmarks } = BrowserExtension as typeof BrowserExtension & {
+  getBookmarks?: () => Promise<BrowserBookmark[]>;
+};
 
 function isURL(value: string): boolean {
   const trimmed = value.trim();
@@ -87,10 +97,12 @@ export default function Command() {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [currentProfile, setCurrentProfile] = useState("");
-  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
+  const [source, setSource] = useState("all");
+  const [bookmarks, setBookmarks] = useState<OmniBookmark[]>([]);
+  const [loadingBookmarks, setLoadingBookmarks] = useState(!!getBookmarks);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [favicons, setFavicons] = useState<Map<string, string>>(new Map());
-  const [isLoading, setIsLoading] = useState(true);
+  const [loadingHistory, setLoadingHistory] = useState(false);
 
   // Tabs come from the browser bridge, independent of the selected profile.
   // There is no push event for tab changes, so poll; skip state updates when
@@ -98,13 +110,14 @@ export default function Command() {
   useEffect(() => {
     const load = async () => {
       try {
-        const next = await BrowserExtension.getTabs();
+        const next: Tab[] = await BrowserExtension.getTabs();
         setTabs((prev) =>
           prev.length === next.length &&
           prev.every(
             (t, i) =>
               t.id === next[i].id &&
               t.browserId === next[i].browserId &&
+              t.browserLabel === next[i].browserLabel &&
               t.url === next[i].url &&
               t.title === next[i].title &&
               t.active === next[i].active &&
@@ -124,37 +137,80 @@ export default function Command() {
   }, []);
 
   useEffect(() => {
-    (async () => {
+    if (!getBookmarks) return;
+    void getBookmarks()
+      .then((items) => {
+        const sorted = items.sort((a, b) => b.dateAdded - a.dateAdded);
+        setBookmarks(sorted.map((b) => ({ ...b, folder: b.folder.join(" / ") })));
+      })
+      .catch(() => setBookmarks([]))
+      .finally(() => setLoadingBookmarks(false));
+  }, []);
+
+  useEffect(() => {
+    void (async () => {
       const { profiles, defaultProfile } = await getFirefoxProfiles();
       const stored = await getStoredFirefoxProfile();
-      const selected = profiles.find((p) => p.path === stored)?.path ?? defaultProfile;
       setProfiles(profiles);
-      setCurrentProfile(selected);
-    })();
+      setCurrentProfile(profiles.find((p) => p.path === stored)?.path ?? defaultProfile);
+    })().catch(() => {
+      // Firefox history is optional; the bridge works without a local profile.
+    });
   }, []);
 
   useEffect(() => {
     if (!currentProfile) return;
-    (async () => {
-      setIsLoading(true);
-      try {
-        const db = await initDatabase(currentProfile);
-        const folders = loadFolders(db);
-        const bookmarks = loadBookmarks(db, folders);
-        setBookmarks(bookmarks);
-        setHistory(loadHistory(db));
+    let cancelled = false;
+    setLoadingHistory(true);
+    setHistory([]);
+    if (!getBookmarks) setBookmarks([]);
+    void initDatabase(currentProfile)
+      .then((db) => {
         try {
-          // Favicons are cosmetic; failures (e.g. locked favicons.sqlite) are non-fatal.
-          setFavicons(await getFavicons(currentProfile, bookmarks.map((b) => b.domain)));
-        } catch {
-          setFavicons(new Map());
+          if (cancelled) return;
+          if (!getBookmarks) setBookmarks(loadBookmarks(db, loadFolders(db)));
+          setHistory(loadHistory(db));
+        } finally {
+          db.close();
         }
-      } catch {
-        // No readable profile: tabs and web search still work.
-      }
-      setIsLoading(false);
-    })();
+      })
+      .catch(() => {
+        // A locked or missing places database must not hide bridge results.
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingHistory(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [currentProfile]);
+
+  useEffect(() => {
+    if (!currentProfile) return;
+    let cancelled = false;
+    const hosts = bookmarks.map(({ url }) => (URL.canParse(url) ? new URL(url).hostname : ""));
+    void getFavicons(currentProfile, hosts)
+      .catch(() => new Map<string, string>())
+      .then((icons) => {
+        if (!cancelled) setFavicons(icons);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentProfile, bookmarks]);
+
+  const browsers = new Map<string, string>();
+  for (const { browserId, browserLabel } of [...bookmarks, ...tabs]) {
+    if (browserId && browserLabel) browsers.set(browserId, browserLabel);
+  }
+  const localOnly = source.startsWith("profile:");
+  const browserId = browsers.has(source) ? source : undefined;
+  const showLabels = !browserId && browsers.size > 1;
+  const matchesSource = (item: { browserId?: string }) =>
+    localOnly ? !item.browserId : !browserId || item.browserId === browserId;
+  const visibleTabs = tabs.filter(matchesSource);
+  const visibleBookmarks = bookmarks.filter(matchesSource);
+  const visibleHistory = browserId ? [] : history;
 
   const trimmed = query.trim();
   const iconFor = (url: string, fallback: ImageLike) => {
@@ -170,26 +226,38 @@ export default function Command() {
       // Explicitly keep builtin fuzzy filtering while tracking the query
       // for the search fallback.
       filtering={true}
-      isLoading={isLoading}
+      isLoading={loadingBookmarks || loadingHistory}
       onSearchTextChange={setQuery}
       searchBarPlaceholder="Search tabs, bookmarks, history, or the web"
       searchBarAccessory={
         <List.Dropdown
-          tooltip="Profile"
-          value={currentProfile}
+          tooltip="Browser or Firefox profile"
+          value={localOnly || browserId ? source : "all"}
           onChange={(value) => {
-            setCurrentProfile(value);
-            void setStoredFirefoxProfile(value);
+            setSource(value);
+            if (value.startsWith("profile:")) {
+              const profile = value.slice("profile:".length);
+              setCurrentProfile(profile);
+              void setStoredFirefoxProfile(profile);
+            }
           }}
         >
-          {profiles.map((profile) => (
-            <List.Dropdown.Item
-              key={profile.path}
-              icon={Icon.Person}
-              title={profile.name || profile.path}
-              value={profile.path}
-            />
+          <List.Dropdown.Item title="All Browsers" value="all" />
+          {[...browsers].map(([id, label]) => (
+            <List.Dropdown.Item key={id} title={label} value={id} />
           ))}
+          {profiles.length > 0 && (
+            <List.Dropdown.Section title={getBookmarks ? "Firefox History" : "Local Firefox Profiles"}>
+              {profiles.map((profile) => (
+                <List.Dropdown.Item
+                  key={profile.path}
+                  icon={Icon.Person}
+                  title={profile.name || profile.path}
+                  value={`profile:${profile.path}`}
+                />
+              ))}
+            </List.Dropdown.Section>
+          )}
         </List.Dropdown>
       }
       actions={trimmed ? <SearchFallbackPanel query={trimmed} /> : undefined}
@@ -216,17 +284,18 @@ export default function Command() {
         />
       ) : null}
 
-      <List.Section title={`Open Tabs (${tabs.length})`}>
-        {tabs.map((tab) => (
+      <List.Section title={`Open Tabs (${visibleTabs.length})`}>
+        {visibleTabs.map((tab) => (
           <List.Item
             key={`tab-${tab.browserId}-${tab.id}`}
             icon={iconFor(tab.url, Icon.AppWindow)}
+            active={tab.active}
             title={tab.title ?? tab.url}
             subtitle={tab.url}
             accessories={[
               ...(tab.pinned ? [{ icon: Icon.Pin, tooltip: "Pinned tab" }] : []),
               ...(tab.audible ? [{ icon: Icon.Speaker, tooltip: "Playing audio" }] : []),
-              ...(tab.active ? [{ icon: Icon.CheckCircle, tooltip: "Active tab" }] : []),
+              ...(showLabels && tab.browserLabel ? [{ tag: tab.browserLabel }] : []),
             ]}
             actions={
               <ActionPanel>
@@ -253,21 +322,24 @@ export default function Command() {
         ))}
       </List.Section>
 
-      <List.Section title={`Bookmarks (${bookmarks.length})`}>
-        {bookmarks.map((b) => (
+      <List.Section title={`Bookmarks (${visibleBookmarks.length})`}>
+        {visibleBookmarks.map((b) => (
           <List.Item
-            key={`bookmark-${b.id}`}
+            key={`bookmark-${b.browserId ?? "local"}-${b.id}`}
             icon={iconFor(b.url, Icon.Bookmark)}
-            title={b.title}
+            title={b.title || b.url}
             subtitle={b.url}
-            accessories={b.folder ? [{ icon: Icon.Folder, tag: b.folder }] : []}
+            accessories={[
+              ...(b.folder ? [{ icon: Icon.Folder, tag: b.folder }] : []),
+              ...(showLabels && b.browserId ? [{ tag: browsers.get(b.browserId) }] : []),
+            ]}
             actions={<OpenUrlActions url={b.url} query={trimmed} />}
           />
         ))}
       </List.Section>
 
-      <List.Section title={`History (${history.length})`}>
-        {history.map((item) => (
+      <List.Section title={`Firefox History (${visibleHistory.length})`}>
+        {visibleHistory.map((item) => (
           <List.Item
             key={`history-${item.id}`}
             icon={iconFor(item.url, Icon.Globe01)}
@@ -280,7 +352,7 @@ export default function Command() {
 
       <List.EmptyView
         title="Nothing to search yet"
-        description="Open tabs, bookmarks, and history appear here once Firefox is set up."
+        description="Connect a browser to Vicinae and grant bookmark access, or select a Firefox profile."
         icon={Icon.MagnifyingGlass}
       />
     </List>
