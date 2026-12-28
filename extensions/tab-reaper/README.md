@@ -8,6 +8,11 @@ Tabs that are currently active, pinned, or playing audio are never
 closed. Closed tabs can still be restored from the browser's
 recently-closed history.
 
+Playing audio also counts as use: a tab that was heard playing is kept
+until the max age has passed since then, so pausing music doesn't get its
+tab closed right away. Audio is only checked on each run, so sounds
+between two runs go unnoticed.
+
 ## Requirements
 
 - Vicinae with the [browser extension](https://github.com/vicinaehq/vicinae/tree/main/src/browser-extension) installed and connected
