@@ -21,13 +21,15 @@ Run the setup commands from `extensions/notifications`. If `plugins enable` repo
 
 | Action | Shortcut |
 | --- | --- |
-| Run the notification's own action (first one) | Enter |
+| Run the notification's own action (the default one if it has several) | Enter |
 | Show/hide the detail pane | Shift+Tab |
 | Copy the notification text | Ctrl+Shift+C |
 | Dismiss the selected notification | Ctrl+X |
 | Clear all notifications of the selected app | Ctrl+Alt+Backspace |
 | Clear all notifications (asks for confirmation) | Ctrl+Shift+X |
 | Refresh the list | Ctrl+R |
+
+The list updates every few seconds while the command is open. Running a notification's action closes the Vicinae window. Searching also matches the app name.
 
 The copy, dismiss, clear-all, and refresh shortcuts are Vicinae's shared action shortcuts, so they follow the user's own keybinding preferences.
 

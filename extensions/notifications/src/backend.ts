@@ -20,23 +20,93 @@ export type NotificationGroup = {
   notifications: Notification[];
 };
 
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  ndash: "–",
+  mdash: "—",
+  lsquo: "‘",
+  rsquo: "’",
+  ldquo: "“",
+  rdquo: "”",
+  bull: "•",
+  middot: "·",
+  hellip: "…",
+};
+
+// Only real markup is stripped, so text like "a < b" or "Vec<T>" survives.
+const MARKUP_TAG =
+  /<\/?(?:a|b|big|blockquote|body|br|center|code|div|em|font|h[1-6]|hr|html|i|img|li|ol|p|pre|qt|s|small|span|strong|sub|sup|table|td|th|tr|tt|u|ul)(?:\s[^<>]*)?\/?>/gi;
+
+// Single pass, so an escaped "&amp;lt;" becomes "&lt;" and not "<".
+function decodeEntities(value: string): string {
+  return value.replace(/&(#\d+|#x[0-9a-f]+|[a-z]+);/gi, (match, entity: string) => {
+    if (!entity.startsWith("#")) return NAMED_ENTITIES[entity.toLowerCase()] ?? match;
+    const code = /^#x/i.test(entity)
+      ? Number.parseInt(entity.slice(2), 16)
+      : Number.parseInt(entity.slice(1), 10);
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+  });
+}
+
 /**
- * Turns the markup senders put into notification bodies into plain text, so
- * the detail view does not show raw HTML tags.
+ * Turns the markup senders put into notification bodies into plain text.
+ * Links keep their address.
  */
 export function toPlainText(value: string): string {
-  return value
+  const text = value
+    .replace(
+      /<a\s[^<>]*?href\s*=\s*(["'])(.*?)\1[^<>]*>(.*?)<\/a>/gis,
+      (_, _quote, href: string, label: string) => {
+        const visible = label.replace(MARKUP_TAG, "").trim();
+        return visible && visible !== href ? `${visible} (${href})` : href;
+      },
+    )
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|li|tr)>/gi, "\n")
-    .replace(/<[^>]*>/g, "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&amp;/gi, "&")
+    .replace(MARKUP_TAG, "");
+  return decodeEntities(text)
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+/**
+ * Escapes plain text for a markdown view. Senders control this text, so it must
+ * not be able to embed images, which the launcher would fetch from the network.
+ */
+export function toMarkdown(text: string): string {
+  return text
+    .split(/(https?:\/\/[^\s<>]*[^\s<>.,;:!?'")\]])/)
+    .map((part, index) =>
+      index % 2 === 1
+        ? `<${part}>`
+        : part
+            .replace(/[!-/:-@[-`{-~]/g, "\\$&")
+            .replace(/^[ \t]+/gm, (indent) => "\u00a0".repeat(indent.length))
+            .replace(/\n/g, "  \n"),
+    )
+    .join("");
+}
+
+/** Time for today's notifications, with the day added for older ones. */
+export function formatReceived(timestamp: string, now = new Date()): string {
+  const date = new Date(Number(timestamp));
+  const time = date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  if (date.toDateString() === now.toDateString()) return time;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return `Yesterday ${time}`;
+  return `${date.toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${time}`;
+}
+
+/** Puts the sender's default action first, so Enter runs it. */
+export function defaultActionFirst(actions: NotificationAction[]): NotificationAction[] {
+  return [...actions].sort(
+    (a, b) => Number(b.id === "default") - Number(a.id === "default"),
+  );
 }
 
 export const URGENCY_LABELS = ["Low", "Normal", "Critical"];
@@ -45,35 +115,34 @@ export function urgencyLabel(urgency: number): string {
   return URGENCY_LABELS[urgency] ?? "Normal";
 }
 
+function isNotification(item: unknown): item is Notification {
+  if (!item || typeof item !== "object") return false;
+  const value = item as Record<string, unknown>;
+  return (
+    ["id", "timestamp", "appName", "summary", "body", "icon"].every(
+      (key) => typeof value[key] === "string",
+    ) &&
+    typeof value.urgency === "number" &&
+    Array.isArray(value.actions) &&
+    value.actions.every(
+      (action) =>
+        action &&
+        typeof action === "object" &&
+        typeof action.index === "number" &&
+        typeof action.id === "string" &&
+        typeof action.title === "string",
+    )
+  );
+}
+
+/** Skips malformed entries, but fails when nothing in the response is usable. */
 export function parseNotifications(output: string): Notification[] {
   const value: unknown = JSON.parse(output);
-  if (
-    !Array.isArray(value) ||
-    !value.every(
-      (item) =>
-        item &&
-        typeof item === "object" &&
-        typeof item.id === "string" &&
-        typeof item.timestamp === "string" &&
-        typeof item.appName === "string" &&
-        typeof item.summary === "string" &&
-        typeof item.body === "string" &&
-        typeof item.urgency === "number" &&
-        typeof item.icon === "string" &&
-        Array.isArray(item.actions) &&
-        item.actions.every(
-          (action: unknown) =>
-            action &&
-            typeof action === "object" &&
-            typeof (action as NotificationAction).index === "number" &&
-            typeof (action as NotificationAction).id === "string" &&
-            typeof (action as NotificationAction).title === "string",
-        ),
-    )
-  ) {
+  const notifications = Array.isArray(value) ? value.filter(isNotification) : [];
+  if (!Array.isArray(value) || (value.length > 0 && notifications.length === 0)) {
     throw new Error("Dux Shell returned invalid notification data");
   }
-  return value as Notification[];
+  return notifications;
 }
 
 export function bridgeSetupError(status: string): string | undefined {
