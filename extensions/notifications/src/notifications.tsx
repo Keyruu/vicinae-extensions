@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Action,
   ActionPanel,
@@ -7,6 +7,7 @@ import {
   Icon,
   Keyboard,
   List,
+  closeMainWindow,
   confirmAlert,
   showToast,
   Toast,
@@ -14,10 +15,13 @@ import {
 import {
   clearAll,
   clearApp,
+  defaultActionFirst,
   dismiss,
+  formatReceived,
   groupNotifications,
   invoke,
   listNotifications,
+  toMarkdown,
   toPlainText,
   urgencyLabel,
   type Notification,
@@ -34,26 +38,58 @@ const CLEAR_APP_SHORTCUT: Keyboard.Shortcut = {
   key: "backspace",
 };
 
+const POLL_INTERVAL_MS = 3000;
+
 export default function Notifications() {
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [isShowingDetail, setIsShowingDetail] = useState(false);
 
+  // Only the newest request may update the list; a slower, older one would
+  // bring back notifications that were just dismissed.
+  const latestRequest = useRef(0);
+
+  const load = useCallback(async () => {
+    const request = ++latestRequest.current;
+    try {
+      const next = await listNotifications();
+      if (request !== latestRequest.current) return;
+      setNotifications((previous) =>
+        JSON.stringify(previous) === JSON.stringify(next) ? previous : next,
+      );
+      setError("");
+    } catch (cause) {
+      if (request === latestRequest.current) throw cause;
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      setNotifications(await listNotifications());
-      setError("");
+      await load();
     } catch (cause) {
       setNotifications([]);
       setError(cause instanceof Error ? cause.message : "Unable to load notifications");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [load]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  // The bridge has no push events, so poll. A failed poll keeps the current list.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    let stopped = false;
+    const schedule = () => {
+      if (stopped) return;
+      timer = setTimeout(() => void load().catch(() => {}).then(schedule), POLL_INTERVAL_MS);
+    };
+    void refresh().then(schedule);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [load, refresh]);
 
   async function perform(action: () => Promise<void>) {
     try {
@@ -83,8 +119,8 @@ export default function Notifications() {
     >
       {groups.length === 0 && (
         <List.EmptyView
-          title={error || "No notifications"}
-          description={error ? "Install and enable the Dux Shell bridge, then refresh." : "You're all caught up."}
+          title={error || (loading ? "Loading notifications..." : "No notifications")}
+          description={error ? "Install and enable the Dux Shell bridge, then refresh." : loading ? undefined : "You're all caught up."}
           actions={<ActionPanel><Action title="Refresh" icon={Icon.ArrowClockwise} onAction={() => void refresh()} /></ActionPanel>}
         />
       )}
@@ -94,14 +130,18 @@ export default function Notifications() {
             <List.Item
               key={`${notification.id}:${notification.timestamp}`}
               title={notification.summary || "Notification"}
-              subtitle={notification.body}
+              subtitle={toPlainText(notification.body).replace(/\s+/g, " ")}
+              keywords={[group.appName]}
               icon={notification.icon || Icon.Bell}
-              accessories={[{ text: new Date(Number(notification.timestamp)).toLocaleTimeString() }]}
+              accessories={[{
+                text: formatReceived(notification.timestamp),
+                tooltip: new Date(Number(notification.timestamp)).toLocaleString(),
+              }]}
               detail={
                 <List.Item.Detail
                   markdown={
                     notification.body
-                      ? toPlainText(notification.body)
+                      ? toMarkdown(toPlainText(notification.body))
                       : undefined
                   }
                   metadata={
@@ -136,8 +176,11 @@ export default function Notifications() {
                 <ActionPanel>
                   {notification.actions.length > 0 && (
                     <ActionPanel.Section title="Actions">
-                      {notification.actions.map((action) => (
-                        <Action key={`${action.index}:${action.id}`} title={action.title} onAction={() => void perform(() => invoke(notification, action))} />
+                      {defaultActionFirst(notification.actions).map((action) => (
+                        <Action key={`${action.index}:${action.id}`} title={action.title} onAction={() => void perform(async () => {
+                          await invoke(notification, action);
+                          await closeMainWindow();
+                        })} />
                       ))}
                     </ActionPanel.Section>
                   )}

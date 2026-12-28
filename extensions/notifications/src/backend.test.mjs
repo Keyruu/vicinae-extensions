@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   bridgeSetupError,
+  defaultActionFirst,
+  formatReceived,
   groupNotifications,
   parseNotifications,
+  toMarkdown,
   toPlainText,
   urgencyLabel,
 } from "./backend.ts";
@@ -67,6 +70,54 @@ test("strips notification markup for the detail view", () => {
     toPlainText("line1<br/>line2</p><p>para2"),
     "line1\nline2\npara2",
   );
+});
+
+test("keeps text that only looks like markup", () => {
+  assert.equal(toPlainText("if a < b and c > d"), "if a < b and c > d");
+  assert.equal(toPlainText("Vec<T> &lt;b&gt;"), "Vec<T> <b>");
+});
+
+test("decodes entities once and leaves unknown ones alone", () => {
+  assert.equal(toPlainText("it&apos;s &#8217;x&#x27;"), "it's ’x'");
+  assert.equal(toPlainText("&amp;lt; &bogus; &#99999999;"), "&lt; &bogus; &#99999999;");
+});
+
+test("keeps link addresses", () => {
+  assert.equal(
+    toPlainText('see <a href="https://x.dev/?a=1&amp;b=2"><b>here</b></a>'),
+    "see here (https://x.dev/?a=1&b=2)",
+  );
+  assert.equal(toPlainText('<a href="https://x.dev">https://x.dev</a>'), "https://x.dev");
+});
+
+test("escapes markdown but keeps line breaks and links", () => {
+  assert.equal(toMarkdown("# a_b\n    c"), "\\# a\\_b  \n\u00a0\u00a0\u00a0\u00a0c");
+  assert.equal(toMarkdown("go to https://x.dev/a_b."), "go to <https://x.dev/a_b>\\.");
+  assert.ok(!toMarkdown("![x](https://evil.dev/p.png)").includes("]("));
+  assert.ok(toMarkdown("![x](https://evil.dev/p.png)").startsWith("\\!\\["));
+});
+
+test("adds the day to notifications that are not from today", () => {
+  const now = new Date(2026, 11, 29, 12, 0);
+  const at = (...args) => String(new Date(...args).getTime());
+  const time = formatReceived(at(2026, 11, 29, 9, 5), now);
+  assert.match(time, /9.05/);
+  assert.equal(formatReceived(at(2026, 11, 28, 9, 5), now), `Yesterday ${time}`);
+  assert.match(formatReceived(at(2026, 11, 26, 9, 5), now), /26/);
+});
+
+test("puts the default action first and keeps the other order", () => {
+  const actions = ["reply", "default", "mute"].map((id, index) => ({ index, id, title: id }));
+  assert.deepEqual(
+    defaultActionFirst(actions).map((action) => [action.id, action.index]),
+    [["default", 1], ["reply", 0], ["mute", 2]],
+  );
+});
+
+test("skips malformed notifications when others are fine", () => {
+  const item = notification({});
+  assert.deepEqual(parseNotifications(JSON.stringify([null, { id: 1 }, item])), [item]);
+  assert.deepEqual(parseNotifications("[]"), []);
 });
 
 test("labels known urgencies and falls back to normal", () => {
