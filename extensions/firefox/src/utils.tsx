@@ -3,7 +3,7 @@ import { homedir } from "os";
 import path from "path";
 import { promisify } from "util";
 
-import { Action, ActionPanel, getPreferenceValues, LocalStorage, showToast, Toast } from "@vicinae/api";
+import { Action, ActionPanel, getPreferenceValues, Keyboard, LocalStorage, showToast, Toast } from "@vicinae/api";
 import ini from "ini";
 import initSqlJs, { Database } from "sql.js";
 
@@ -95,7 +95,11 @@ export function createCommonActions(url: string) {
   return (
     <ActionPanel>
       <Action.OpenInBrowser title="Open in Browser" url={url} />
-      <Action.CopyToClipboard title="Copy Link" content={url} />
+      <Action.CopyToClipboard
+        title="Copy URL"
+        content={url}
+        shortcut={Keyboard.Shortcut.Common.Copy}
+      />
     </ActionPanel>
   );
 }

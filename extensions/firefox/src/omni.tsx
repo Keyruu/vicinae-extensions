@@ -9,7 +9,7 @@ import {
   open,
   type ImageLike,
 } from "@vicinae/api";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { getFavicons } from "./favicons";
 import { loadBookmarks, loadFolders, loadHistory } from "./places";
@@ -24,6 +24,8 @@ import {
 
 const SEARCH_URL = "https://duckduckgo.com/?q=";
 const HISTORY_DEBOUNCE_MS = 150;
+// Browsers report tab changes back to Vicinae shortly after an action completes.
+const TAB_SETTLE_MS = 300;
 
 type Tab = BrowserExtension.Tab;
 // Items without a browserId were read from the local Firefox profile.
@@ -79,7 +81,47 @@ function SearchFallbackPanel({ query }: { query: string }) {
   );
 }
 
-function OpenUrlActions({ url, query }: { url: string; query: string }) {
+function CopyActions({ url, title }: { url: string; title?: string }) {
+  return (
+    <>
+      <Action.CopyToClipboard
+        title="Copy URL"
+        content={url}
+        shortcut={Keyboard.Shortcut.Common.Copy}
+      />
+      {title ? (
+        <Action.CopyToClipboard
+          title="Copy Title"
+          content={title}
+          shortcut={Keyboard.Shortcut.Common.CopyName}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function RefreshAction({ onRefresh }: { onRefresh: () => void }) {
+  return (
+    <Action
+      title="Refresh"
+      icon={Icon.ArrowClockwise}
+      shortcut={Keyboard.Shortcut.Common.Refresh}
+      onAction={onRefresh}
+    />
+  );
+}
+
+function OpenUrlActions({
+  url,
+  title,
+  query,
+  onRefresh,
+}: {
+  url: string;
+  title: string;
+  query: string;
+  onRefresh: () => void;
+}) {
   return (
     <ActionPanel>
       <Action
@@ -91,22 +133,31 @@ function OpenUrlActions({ url, query }: { url: string; query: string }) {
         }}
       />
       {query ? <SearchAction query={query} /> : null}
-      <Action.CopyToClipboard title="Copy URL" content={url} />
+      <CopyActions url={url} title={title} />
+      <RefreshAction onRefresh={onRefresh} />
     </ActionPanel>
   );
 }
 
-function TabActions({ tab, query, onChange }: { tab: Tab; query: string; onChange: () => void }) {
-  // Older Vicinae versions, outdated browser extensions and missing permissions all reject here.
-  const run = async (failure: string, action: () => Promise<void>) => {
-    try {
-      await action();
-      onChange();
-    } catch (error) {
-      await showErrorToast(failure, error instanceof Error ? error.message : String(error));
-    }
-  };
+/** Shows the expected result right away; `null` removes the tab from the list. */
+type RunTabAction = (
+  failure: string,
+  action: () => Promise<void>,
+  expected?: Partial<Tab> | null,
+) => Promise<void>;
 
+function TabActions({
+  tab,
+  query,
+  run,
+  onRefresh,
+}: {
+  tab: Tab;
+  query: string;
+  run: RunTabAction;
+  onRefresh: () => void;
+}) {
+  // The second action is bound to Shift+Enter, so it must never be a destructive one.
   return (
     <ActionPanel>
       <Action
@@ -117,23 +168,28 @@ function TabActions({ tab, query, onChange }: { tab: Tab; query: string; onChang
           tab.focus();
         }}
       />
-      <Action title="Close Tab" icon={Icon.MinusCircle} onAction={() => tab.close()} />
       {query ? <SearchAction query={query} /> : null}
-      <Action.CopyToClipboard title="Copy URL" content={tab.url} />
+      <CopyActions url={tab.url} title={tab.title} />
       <Action
         title={tab.pinned ? "Unpin Tab" : "Pin Tab"}
         icon={tab.pinned ? Icon.PinDisabled : Icon.Pin}
         shortcut={Keyboard.Shortcut.Common.Pin}
-        onAction={() => run("Could not change pin", () => tab.setPinned(!tab.pinned))}
+        onAction={() =>
+          run("Could not change pin", () => tab.setPinned(!tab.pinned), { pinned: !tab.pinned })
+        }
       />
       <Action
         title={tab.muted ? "Unmute Tab" : "Mute Tab"}
         icon={tab.muted ? Icon.SpeakerOn : Icon.SpeakerOff}
-        onAction={() => run("Could not change mute", () => tab.setMuted(!tab.muted))}
+        shortcut={{ modifiers: ["cmd"], key: "m" }}
+        onAction={() =>
+          run("Could not change mute", () => tab.setMuted(!tab.muted), { muted: !tab.muted })
+        }
       />
       <Action
         title="Bookmark Tab"
         icon={Icon.Bookmark}
+        shortcut={Keyboard.Shortcut.Common.Save}
         onAction={() => run("Could not bookmark tab", () => tab.bookmark())}
       />
       <Action
@@ -141,6 +197,20 @@ function TabActions({ tab, query, onChange }: { tab: Tab; query: string; onChang
         icon={Icon.Duplicate}
         shortcut={Keyboard.Shortcut.Common.Duplicate}
         onAction={() => run("Could not duplicate tab", () => tab.duplicate())}
+      />
+      <RefreshAction onRefresh={onRefresh} />
+      <Action
+        title="Close Tab"
+        icon={Icon.Trash}
+        style={Action.Style.Destructive}
+        shortcut={Keyboard.Shortcut.Common.Remove}
+        onAction={() =>
+          run(
+            "Could not close tab",
+            () => BrowserExtension.closeTab(tab.browserId, tab.id),
+            null,
+          )
+        }
       />
     </ActionPanel>
   );
@@ -162,6 +232,7 @@ export default function Command() {
   const [localHistory, setLocalHistory] = useState<PageItem[]>([]);
   const [favicons, setFavicons] = useState<Map<string, string>>(new Map());
   const [loadingLocal, setLoadingLocal] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
 
   const trimmed = query.trim();
   const localOnly = source.startsWith("profile:");
@@ -174,9 +245,13 @@ export default function Command() {
   // Tabs come from the browser bridge, independent of the selected profile.
   // There is no push event for tab changes, so poll; skip state updates when
   // nothing changed to avoid re-render churn.
+  // Only the newest request counts: an older one could bring back a closed tab.
+  const latestTabRequest = useRef(0);
   const loadTabs = useCallback(async () => {
+    const request = ++latestTabRequest.current;
     try {
       const next = await BrowserExtension.getTabs();
+      if (request !== latestTabRequest.current) return;
       setTabs((prev) =>
         prev.length === next.length &&
         prev.every(
@@ -215,7 +290,39 @@ export default function Command() {
     }
   }, []);
 
-  useEffect(() => void loadBridgeBookmarks(), [loadBridgeBookmarks]);
+  useEffect(() => void loadBridgeBookmarks(), [loadBridgeBookmarks, reloadKey]);
+
+  const refresh = () => {
+    void loadTabs();
+    setReloadKey((key) => key + 1);
+  };
+
+  const runTabAction = async (
+    tab: Tab,
+    ...[failure, action, expected]: Parameters<RunTabAction>
+  ) => {
+    if (expected !== undefined) {
+      latestTabRequest.current++;
+      setTabs((prev) =>
+        prev.flatMap((t) => {
+          if (t.id !== tab.id || t.browserId !== tab.browserId) return [t];
+          return expected ? [{ ...t, ...expected }] : [];
+        }),
+      );
+    }
+    try {
+      await action();
+    } catch (error) {
+      // Older Vicinae versions, outdated browser extensions and missing permissions end up here.
+      await loadTabs();
+      await showErrorToast(failure, error instanceof Error ? error.message : String(error));
+      return;
+    }
+    setTimeout(() => {
+      void loadTabs();
+      void loadBridgeBookmarks();
+    }, TAB_SETTLE_MS);
+  };
 
   // Recent pages decide whether the bridge offers history at all; an empty
   // search result alone must not trigger the local fallback.
@@ -228,7 +335,7 @@ export default function Command() {
         setHasBridgeHistory(false);
       }
     })();
-  }, []);
+  }, [reloadKey]);
 
   // The bridge caps results per browser, so let the browsers search their full history.
   useEffect(() => {
@@ -252,7 +359,7 @@ export default function Command() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [hasBridgeHistory, trimmed]);
+  }, [hasBridgeHistory, trimmed, reloadKey]);
 
   useEffect(() => {
     void (async () => {
@@ -290,7 +397,7 @@ export default function Command() {
     return () => {
       cancelled = true;
     };
-  }, [currentProfile, needsLocal]);
+  }, [currentProfile, needsLocal, reloadKey]);
 
   useEffect(() => {
     if (!currentProfile) return;
@@ -383,7 +490,7 @@ export default function Command() {
                   await open(normalizeURL(trimmed));
                 }}
               />
-              <Action.CopyToClipboard title="Copy URL" content={normalizeURL(trimmed)} />
+              <CopyActions url={normalizeURL(trimmed)} />
             </ActionPanel>
           }
         />
@@ -407,10 +514,8 @@ export default function Command() {
               <TabActions
                 tab={tab}
                 query={trimmed}
-                onChange={() => {
-                  void loadTabs();
-                  void loadBridgeBookmarks();
-                }}
+                run={(...args) => runTabAction(tab, ...args)}
+                onRefresh={refresh}
               />
             }
           />
@@ -428,7 +533,9 @@ export default function Command() {
               ...(b.folder ? [{ icon: Icon.Folder, tag: b.folder }] : []),
               ...(showLabels && b.browserLabel ? [{ tag: b.browserLabel }] : []),
             ]}
-            actions={<OpenUrlActions url={b.url} query={trimmed} />}
+            actions={
+              <OpenUrlActions url={b.url} title={b.title} query={trimmed} onRefresh={refresh} />
+            }
           />
         ))}
       </List.Section>
@@ -441,7 +548,14 @@ export default function Command() {
             title={item.title || item.url}
             subtitle={item.url}
             accessories={showLabels && item.browserLabel ? [{ tag: item.browserLabel }] : []}
-            actions={<OpenUrlActions url={item.url} query={trimmed} />}
+            actions={
+              <OpenUrlActions
+                url={item.url}
+                title={item.title}
+                query={trimmed}
+                onRefresh={refresh}
+              />
+            }
           />
         ))}
       </List.Section>
