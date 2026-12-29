@@ -3,6 +3,7 @@ import {
   Action,
   ActionPanel,
   Alert,
+  Cache,
   Clipboard,
   Icon,
   Keyboard,
@@ -13,6 +14,7 @@ import {
   Toast,
 } from "@vicinae/api";
 import {
+  appLabel,
   clearAll,
   clearApp,
   defaultActionFirst,
@@ -21,6 +23,7 @@ import {
   groupNotifications,
   invoke,
   listNotifications,
+  newestFirst,
   toMarkdown,
   toPlainText,
   urgencyLabel,
@@ -40,11 +43,19 @@ const CLEAR_APP_SHORTCUT: Keyboard.Shortcut = {
 
 const POLL_INTERVAL_MS = 3000;
 
+type DisplayMode = "newest" | "app";
+const DISPLAY_MODE_KEY = "displayMode";
+// Vicinae doesn't remember list dropdown values, so keep the choice here.
+const cache = new Cache({ namespace: "view" });
+
 export default function Notifications() {
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [isShowingDetail, setIsShowingDetail] = useState(false);
+  const [displayMode, setDisplayMode] = useState<DisplayMode>(() =>
+    cache.get(DISPLAY_MODE_KEY) === "app" ? "app" : "newest",
+  );
 
   // Only the newest request may update the list; a slower, older one would
   // bring back notifications that were just dismissed.
@@ -109,138 +120,162 @@ export default function Notifications() {
     await showToast(Toast.Style.Success, "Notification copied");
   }
 
-  const groups = groupNotifications(notifications);
+  function changeDisplayMode(value: string) {
+    const mode: DisplayMode = value === "app" ? "app" : "newest";
+    cache.set(DISPLAY_MODE_KEY, mode);
+    setDisplayMode(mode);
+  }
+
+  function renderItem(notification: Notification) {
+    const app = appLabel(notification);
+    return (
+      <List.Item
+        key={`${notification.id}:${notification.timestamp}`}
+        title={notification.summary || "Notification"}
+        subtitle={toPlainText(notification.body).replace(/\s+/g, " ")}
+        keywords={[app]}
+        icon={notification.icon || Icon.Bell}
+        accessories={[
+          ...(displayMode === "newest" ? [{ tag: app }] : []),
+          {
+            text: formatReceived(notification.timestamp),
+            tooltip: new Date(Number(notification.timestamp)).toLocaleString(),
+          },
+        ]}
+        detail={
+          <List.Item.Detail
+            markdown={
+              notification.body
+                ? toMarkdown(toPlainText(notification.body))
+                : undefined
+            }
+            metadata={
+              <List.Item.Detail.Metadata>
+                <List.Item.Detail.Metadata.Label
+                  title="App"
+                  text={app}
+                />
+                <List.Item.Detail.Metadata.Label
+                  title="Received"
+                  text={new Date(
+                    Number(notification.timestamp),
+                  ).toLocaleString()}
+                />
+                <List.Item.Detail.Metadata.Label
+                  title="Urgency"
+                  text={urgencyLabel(notification.urgency)}
+                />
+                {notification.actions.length > 0 && (
+                  <List.Item.Detail.Metadata.Label
+                    title="Actions"
+                    text={notification.actions
+                      .map((action) => action.title)
+                      .join(", ")}
+                  />
+                )}
+              </List.Item.Detail.Metadata>
+            }
+          />
+        }
+        actions={
+          <ActionPanel>
+            {notification.actions.length > 0 && (
+              <ActionPanel.Section title="Actions">
+                {defaultActionFirst(notification.actions).map((action) => (
+                  <Action key={`${action.index}:${action.id}`} title={action.title} onAction={() => void perform(async () => {
+                    await invoke(notification, action);
+                    await closeMainWindow();
+                  })} />
+                ))}
+              </ActionPanel.Section>
+            )}
+            <ActionPanel.Section title="View">
+              <Action
+                title={isShowingDetail ? "Hide Details" : "Show Details"}
+                icon={Icon.Eye}
+                shortcut={TOGGLE_DETAIL_SHORTCUT}
+                onAction={() => setIsShowingDetail((shown) => !shown)}
+              />
+              <Action
+                title="Refresh"
+                icon={Icon.ArrowClockwise}
+                shortcut={Keyboard.Shortcut.Common.Refresh}
+                onAction={() => void refresh()}
+              />
+            </ActionPanel.Section>
+            <ActionPanel.Section title="Manage">
+              <Action
+                title="Copy Notification Text"
+                icon={Icon.CopyClipboard}
+                shortcut={Keyboard.Shortcut.Common.Copy}
+                onAction={() => void copyText(notification)}
+              />
+              <Action
+                title="Dismiss Notification"
+                icon={Icon.Trash}
+                style={Action.Style.Destructive}
+                shortcut={Keyboard.Shortcut.Common.Remove}
+                onAction={() => void perform(() => dismiss(notification))}
+              />
+              <Action
+                title={`Clear ${app}`}
+                icon={Icon.Trash}
+                style={Action.Style.Destructive}
+                shortcut={CLEAR_APP_SHORTCUT}
+                onAction={() => void perform(() => clearApp(notification.appName))}
+              />
+              <Action
+                title="Clear All Notifications"
+                icon={Icon.Trash}
+                style={Action.Style.Destructive}
+                shortcut={Keyboard.Shortcut.Common.RemoveAll}
+                onAction={() => void perform(async () => {
+                  if (await confirmAlert({
+                    title: "Clear all notifications?",
+                    message: "Every active notification is dismissed. This cannot be undone.",
+                    primaryAction: { title: "Clear All", style: Alert.ActionStyle.Destructive },
+                  })) {
+                    await clearAll();
+                  }
+                })}
+              />
+            </ActionPanel.Section>
+          </ActionPanel>
+        }
+      />
+    );
+  }
 
   return (
     <List
       isLoading={loading}
       isShowingDetail={isShowingDetail}
       searchBarPlaceholder="Search notifications..."
+      searchBarAccessory={
+        <List.Dropdown tooltip="Display mode" value={displayMode} onChange={changeDisplayMode}>
+          <List.Dropdown.Item title="Newest First" value="newest" icon={Icon.Clock} />
+          <List.Dropdown.Item title="Grouped by App" value="app" icon={Icon.AppWindowGrid2x2} />
+        </List.Dropdown>
+      }
     >
-      {groups.length === 0 && (
+      {notifications.length === 0 && (
         <List.EmptyView
           title={error || (loading ? "Loading notifications..." : "No notifications")}
           description={error ? "Install and enable the Dux Shell bridge, then refresh." : loading ? undefined : "You're all caught up."}
           actions={<ActionPanel><Action title="Refresh" icon={Icon.ArrowClockwise} onAction={() => void refresh()} /></ActionPanel>}
         />
       )}
-      {groups.map((group) => (
-        <List.Section key={group.appName} title={group.appName} subtitle={`${group.notifications.length}`}>
-          {group.notifications.map((notification) => (
-            <List.Item
-              key={`${notification.id}:${notification.timestamp}`}
-              title={notification.summary || "Notification"}
-              subtitle={toPlainText(notification.body).replace(/\s+/g, " ")}
-              keywords={[group.appName]}
-              icon={notification.icon || Icon.Bell}
-              accessories={[{
-                text: formatReceived(notification.timestamp),
-                tooltip: new Date(Number(notification.timestamp)).toLocaleString(),
-              }]}
-              detail={
-                <List.Item.Detail
-                  markdown={
-                    notification.body
-                      ? toMarkdown(toPlainText(notification.body))
-                      : undefined
-                  }
-                  metadata={
-                    <List.Item.Detail.Metadata>
-                      <List.Item.Detail.Metadata.Label
-                        title="App"
-                        text={group.appName}
-                      />
-                      <List.Item.Detail.Metadata.Label
-                        title="Received"
-                        text={new Date(
-                          Number(notification.timestamp),
-                        ).toLocaleString()}
-                      />
-                      <List.Item.Detail.Metadata.Label
-                        title="Urgency"
-                        text={urgencyLabel(notification.urgency)}
-                      />
-                      {notification.actions.length > 0 && (
-                        <List.Item.Detail.Metadata.Label
-                          title="Actions"
-                          text={notification.actions
-                            .map((action) => action.title)
-                            .join(", ")}
-                        />
-                      )}
-                    </List.Item.Detail.Metadata>
-                  }
-                />
-              }
-              actions={
-                <ActionPanel>
-                  {notification.actions.length > 0 && (
-                    <ActionPanel.Section title="Actions">
-                      {defaultActionFirst(notification.actions).map((action) => (
-                        <Action key={`${action.index}:${action.id}`} title={action.title} onAction={() => void perform(async () => {
-                          await invoke(notification, action);
-                          await closeMainWindow();
-                        })} />
-                      ))}
-                    </ActionPanel.Section>
-                  )}
-                  <ActionPanel.Section title="View">
-                    <Action
-                      title={isShowingDetail ? "Hide Details" : "Show Details"}
-                      icon={Icon.Eye}
-                      shortcut={TOGGLE_DETAIL_SHORTCUT}
-                      onAction={() => setIsShowingDetail((shown) => !shown)}
-                    />
-                    <Action
-                      title="Refresh"
-                      icon={Icon.ArrowClockwise}
-                      shortcut={Keyboard.Shortcut.Common.Refresh}
-                      onAction={() => void refresh()}
-                    />
-                  </ActionPanel.Section>
-                  <ActionPanel.Section title="Manage">
-                    <Action
-                      title="Copy Notification Text"
-                      icon={Icon.CopyClipboard}
-                      shortcut={Keyboard.Shortcut.Common.Copy}
-                      onAction={() => void copyText(notification)}
-                    />
-                    <Action
-                      title="Dismiss Notification"
-                      icon={Icon.Trash}
-                      style={Action.Style.Destructive}
-                      shortcut={Keyboard.Shortcut.Common.Remove}
-                      onAction={() => void perform(() => dismiss(notification))}
-                    />
-                    <Action
-                      title={`Clear ${group.appName}`}
-                      icon={Icon.Trash}
-                      style={Action.Style.Destructive}
-                      shortcut={CLEAR_APP_SHORTCUT}
-                      onAction={() => void perform(() => clearApp(notification.appName))}
-                    />
-                    <Action
-                      title="Clear All Notifications"
-                      icon={Icon.Trash}
-                      style={Action.Style.Destructive}
-                      shortcut={Keyboard.Shortcut.Common.RemoveAll}
-                      onAction={() => void perform(async () => {
-                        if (await confirmAlert({
-                          title: "Clear all notifications?",
-                          message: "Every active notification is dismissed. This cannot be undone.",
-                          primaryAction: { title: "Clear All", style: Alert.ActionStyle.Destructive },
-                        })) {
-                          await clearAll();
-                        }
-                      })}
-                    />
-                  </ActionPanel.Section>
-                </ActionPanel>
-              }
-            />
-          ))}
-        </List.Section>
-      ))}
+      {displayMode === "app"
+        ? groupNotifications(notifications).map((group) => (
+            <List.Section
+              key={group.appName}
+              title={group.appName}
+              subtitle={`${group.notifications.length}`}
+            >
+              {group.notifications.map(renderItem)}
+            </List.Section>
+          ))
+        : newestFirst(notifications).map(renderItem)}
     </List>
   );
 }
