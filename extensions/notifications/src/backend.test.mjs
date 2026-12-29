@@ -5,6 +5,7 @@ import {
   defaultActionFirst,
   formatReceived,
   groupNotifications,
+  newestFirst,
   parseNotifications,
   toMarkdown,
   toPlainText,
@@ -124,6 +125,16 @@ test("labels known urgencies and falls back to normal", () => {
   assert.equal(urgencyLabel(0), "Low");
   assert.equal(urgencyLabel(2), "Critical");
   assert.equal(urgencyLabel(9), "Normal");
+});
+
+test("lists all apps together, newest first, without changing the input", () => {
+  const items = [
+    notification({ id: "1", appName: "Mail", timestamp: "100", urgency: 2 }),
+    notification({ id: "2", appName: "Chat", timestamp: "300" }),
+    notification({ id: "3", appName: "Mail", timestamp: "200" }),
+  ];
+  assert.deepEqual(newestFirst(items).map((n) => n.id), ["2", "3", "1"]);
+  assert.deepEqual(items.map((n) => n.id), ["1", "2", "3"]);
 });
 
 test("orders notifications newest first inside a group", () => {

@@ -205,6 +205,14 @@ export async function listNotifications(): Promise<Notification[]> {
   return parseNotifications(await call("list"));
 }
 
+export function appLabel(notification: Notification): string {
+  return notification.appName || "Unknown app";
+}
+
+export function newestFirst(notifications: Notification[]): Notification[] {
+  return [...notifications].sort((a, b) => Number(b.timestamp) - Number(a.timestamp));
+}
+
 /**
  * Groups notifications per app the way the DMS notification center does:
  * newest first inside a group, groups ordered by highest urgency and then by
@@ -215,16 +223,14 @@ export function groupNotifications(
 ): NotificationGroup[] {
   const groups = new Map<string, Notification[]>();
   for (const notification of notifications) {
-    const app = notification.appName || "Unknown app";
+    const app = appLabel(notification);
     groups.set(app, [...(groups.get(app) ?? []), notification]);
   }
 
   return [...groups.entries()]
     .map(([appName, items]) => ({
       appName,
-      notifications: items.sort(
-        (a, b) => Number(b.timestamp) - Number(a.timestamp),
-      ),
+      notifications: newestFirst(items),
     }))
     .sort((a, b) => {
       const urgency = b.notifications[0].urgency - a.notifications[0].urgency;

@@ -16,7 +16,7 @@
     {
       "name": "notifications",
       "title": "Notifications",
-      "description": "Browse, act on, and clear notifications grouped by app",
+      "description": "Browse, act on, and clear notifications, newest first or grouped by app",
       "mode": "view"
     }
   ],
